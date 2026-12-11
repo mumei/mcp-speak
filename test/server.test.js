@@ -21,7 +21,7 @@ async function withClient(speech, run) {
   }
 }
 
-test("MCP exposes both tools and returns valid successful results", async () => {
+test("MCP exposes its tools and returns valid successful results", async () => {
   await withClient({
     speak: async (args) => validateSpeak(args),
     listVoices: async () => "Kyoko ja_JP # test",
@@ -39,7 +39,7 @@ test("MCP exposes both tools and returns valid successful results", async () => 
     assert.match(tools.tools[0].description, /受付または破棄/);
     assert.match(tools.tools[0].description, /重複報告/);
     assert.match(tools.tools.find((tool) => tool.name === "unmute_speech").description, /明示依頼/);
-    assert.deepEqual(tools.tools.map((tool) => tool.name), ["speak", "list_voices", "queue_status", "stop_speech", "unmute_speech", "mute_speech"]);
+    assert.deepEqual(tools.tools.map((tool) => tool.name), ["speak", "list_voices", "queue_status", "recover_queue", "stop_speech", "unmute_speech", "mute_speech"]);
     const schema = tools.tools[0].inputSchema.properties.rate;
     assert.deepEqual([schema.minimum, schema.maximum, schema.default], [1, 500, undefined]);
     assert.match(schema.description, /共有設定.*175/);
@@ -60,6 +60,7 @@ test("MCP reports invalid input and unknown tools using isError", async () => {
       { name: "speak", arguments: { text: 123 } },
       { name: "speak", arguments: { text: "hello", rate: 0 } },
       { name: "list_voices", arguments: { unexpected: true } },
+      { name: "recover_queue", arguments: { force: true } },
       { name: "unknown", arguments: {} },
     ]) {
       const response = await client.callTool(params);

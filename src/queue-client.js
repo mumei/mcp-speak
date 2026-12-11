@@ -1,6 +1,7 @@
 import net from "node:net";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { prepareConfig, queueConfig, readMessages, send, MAX_TEXT_BYTES } from "./queue-config.js";
 import { createSpeech, validateSpeak } from "./speech.js";
@@ -136,6 +137,16 @@ export function createQueueSpeech({ config = queueConfig(), autostart = true, lo
     history: () => request("history", {}),
     clearHistory: () => request("clear_history", {}),
     stopQueue: () => request("stop", {}),
+    async recoverQueue() {
+      await connect();
+      const previous = socket;
+      const result = await request("recover", {}, false, undefined, previous);
+      if (!result.recovered) return result;
+      if (!previous.closed) await once(previous, "close", { signal: AbortSignal.timeout(requestTimeoutMs) });
+      const status = await request("status", {});
+      if (status.fault) throw new Error(status.fault);
+      return { ...result, workerPid: status.workerPid };
+    },
     mute: (mode) => request("mute", { mode }),
     unmute: () => request("unmute", {}),
     shutdownWorker: () => request("shutdown", {}),
