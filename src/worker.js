@@ -1,6 +1,6 @@
 import net from "node:net";
 import fs from "node:fs/promises";
-import { constants, openSync, readFileSync, closeSync, writeFileSync, renameSync, fstatSync } from "node:fs";
+import { constants, openSync, readFileSync, closeSync, writeFileSync, renameSync, fstatSync, lstatSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,42 @@ import { timingSafeEqual, randomUUID } from "node:crypto";
 import { prepareConfig, queueConfig, readMessages, send, MAX_JOBS, MAX_TEXT_BYTES } from "./queue-config.js";
 import { validateSpeak, validateObject } from "./speech.js";
 import { settingsStore } from "./settings-store.js";
+
+const recoveryRefused = "前の再生の停止を確認できません。再生記録を保持しました";
+
+function processHasExited(pid) {
+  if (!Number.isInteger(pid) || pid < 1 || pid > 0x7fffffff) return false;
+  try { process.kill(pid, 0); }
+  catch (error) { return error.code === "ESRCH"; }
+  return false;
+}
+
+function removeStoppedPlayback(lease) {
+  let fd;
+  try { fd = openSync(lease, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if (error.code === "ENOENT") return false;
+    throw new Error(recoveryRefused, { cause: error });
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0 || stat.size > 1024) {
+      throw new Error("再生記録の種類・権限・サイズが不正です");
+    }
+    const record = JSON.parse(readFileSync(fd, "utf8"));
+    // The guard writes sayPid after spawning. An incomplete record cannot prove that no player was started.
+    if (typeof record?.owner !== "string" || !record.owner || !processHasExited(record.guardPid) || !processHasExited(record.sayPid)) {
+      throw new Error("再生ガードまたは say の停止を確認できません");
+    }
+    const current = lstatSync(lease);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.ctimeMs !== stat.ctimeMs) {
+      throw new Error("確認中に再生記録が変わりました");
+    }
+    unlinkSync(lease);
+    return true;
+  } catch (error) { throw new Error(recoveryRefused, { cause: error }); }
+  finally { closeSync(fd); }
+}
 
 export async function startWorker({ config = queueConfig(), player = ["/usr/bin/say"], idleMs = 60000, playbackMs = 120000, onEvent = () => {} } = {}) {
   const prepared = await prepareConfig(config);
@@ -127,6 +163,19 @@ export async function startWorker({ config = queueConfig(), player = ["/usr/bin/
           cancelActive();
           return reply({ discarded, stopping: Boolean(active) });
         }
+        if (message.type === "recover") {
+          if (shutdown) throw new Error("ワーカーは停止中です");
+          if (draining || queue.length || (active && !processHasExited(active.guard.pid))) {
+            throw new Error("再生処理中または待機中の依頼があるため、共有キューを復旧できません");
+          }
+          // Keep the exclusive listener bound until the record is checked and removed.
+          const removedPlayback = removeStoppedPlayback(lease);
+          if (!removedPlayback && !fault) return reply({ recovered: false });
+          active = undefined;
+          reply({ recovered: true });
+          void close();
+          return;
+        }
         if (message.type === "shutdown") {
           reply({ shuttingDown: true });
           void close();
@@ -232,8 +281,8 @@ export async function startWorker({ config = queueConfig(), player = ["/usr/bin/
     clearTimeout(idleTimer);
     clearQueue();
     cancelActive();
-    for (const socket of sockets) socket.end();
     server.close();
+    for (const socket of sockets) socket.end();
   }
   await new Promise((resolve, reject) => {
     server.once("error", reject);

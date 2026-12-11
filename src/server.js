@@ -34,10 +34,11 @@ export function createServer({ speech = createQueueSpeech() } = {}) {
         description: "このMacで利用可能な音声一覧を取得します",
         inputSchema: { type: "object", properties: {}, additionalProperties: false },
       },
-      ...["queue_status", "stop_speech", "unmute_speech"].map((name) => ({
+      ...["queue_status", "recover_queue", "stop_speech", "unmute_speech"].map((name) => ({
         name,
         description: {
           queue_status: "このMacの共有キューの状態・件数・ミュートモードを確認します",
+          recover_queue: "停止した共有キューを復旧します。前回の再生ガードとsayの停止を確認できた場合だけ再生記録を削除してワーカーを再起動します。ミュート状態は維持し、前の依頼は再送しません",
           stop_speech: "このツールの共有再生と待機分を停止します。ミュート状態は変更しません",
           unmute_speech: "ユーザーの明示依頼でのみ共有ミュートを解除します。AIが勝手に解除しないでください。保留分は順番に再生します",
         }[name],
@@ -69,7 +70,7 @@ export function createServer({ speech = createQueueSpeech() } = {}) {
         const voices = await speech.listVoices();
         return { content: [{ type: "text", text: `利用可能な音声:\n\n${voices}` }] };
       }
-      const operations = { queue_status: "status", stop_speech: "stopQueue", unmute_speech: "unmute" };
+      const operations = { queue_status: "status", recover_queue: "recoverQueue", stop_speech: "stopQueue", unmute_speech: "unmute" };
       if (Object.hasOwn(operations, name)) {
         validateObject(args === undefined ? {} : args, []);
         const result = await speech[operations[name]]();

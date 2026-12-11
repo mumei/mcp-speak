@@ -365,13 +365,86 @@ test("MCP controls report mute mode and reject invalid mode", async (t) => {
 
 test("abandoned playback lease fails closed instead of overlapping unknown speech", async (t) => {
   const c = await context(t);
-  await fs.writeFile(`${c.config.directory}/playback.json`, JSON.stringify({ owner: "abandoned" }));
+  const lease = `${c.config.directory}/playback.json`;
+  const record = JSON.stringify({ owner: "abandoned" });
+  await fs.writeFile(lease, record, { mode: 0o600 });
   const one = c.queue();
   await one.speak({ text: "must not start" });
   const status = await waitFor(async () => { const state = await one.status(); return state.fault && state; });
   assert.match(status.fault, /停止を確認できません/);
+  const client = await c.mcp();
+  const recovery = await client.callTool({ name: "recover_queue" });
+  assert.equal(recovery.isError, true);
+  assert.match(recovery.content[0].text, /停止を確認できません/);
+  assert.equal(await fs.readFile(lease, "utf8"), record);
   await assert.rejects(one.speak({ text: "also denied" }), /停止を確認できません/);
   assert.deepEqual(await c.events(), []);
+});
+
+test("MCP recovers only a stopped playback lease and reconnects to a fresh worker", async (t) => {
+  const c = await context(t, 120000, 5000, true);
+  const lease = `${c.config.directory}/playback.json`;
+  const client = await c.mcp();
+  const one = c.queue();
+  const shortLived = async () => {
+    const child = spawn(process.execPath, ["-e", ""]);
+    assert.deepEqual(await once(child, "exit"), [0, null]);
+    return child.pid;
+  };
+  const [guardPid, sayPid] = await Promise.all([shortLived(), shortLived()]);
+  try {
+    const healthy = await client.callTool({ name: "recover_queue" });
+    assert.notEqual(healthy.isError, true, healthy.content[0].text);
+    assert.deepEqual(JSON.parse(healthy.content[0].text), { recovered: false });
+    assert.equal((await one.status()).workerPid, c.worker.pid);
+
+    const settings = { voice: "Kyoko", rate: 220 };
+    await one.saveSettings(settings);
+    await fs.writeFile(lease, JSON.stringify({ owner: "abandoned", guardPid, sayPid }), { mode: 0o600 });
+    await one.speak({ text: "must not replay" });
+    await waitFor(async () => (await one.status()).fault);
+    await one.mute("hold");
+
+    for (const record of [
+      { owner: "abandoned", guardPid: process.pid, sayPid },
+      { owner: "abandoned", guardPid, sayPid: process.pid },
+      { owner: "abandoned", guardPid },
+    ]) {
+      const contents = JSON.stringify(record);
+      await fs.writeFile(lease, contents);
+      const refused = await client.callTool({ name: "recover_queue" });
+      assert.equal(refused.isError, true);
+      assert.match(refused.content[0].text, /停止を確認できません/);
+      assert.equal(await fs.readFile(lease, "utf8"), contents);
+      assert.equal((await one.status()).workerPid, c.worker.pid);
+    }
+
+    await fs.writeFile(lease, JSON.stringify({ owner: "abandoned", guardPid, sayPid }));
+    const recovery = await client.callTool({ name: "recover_queue" });
+    assert.notEqual(recovery.isError, true, recovery.content[0].text);
+    const result = JSON.parse(recovery.content[0].text);
+    assert.equal(result.recovered, true);
+    assert.notEqual(result.workerPid, c.worker.pid);
+    await assert.rejects(fs.stat(lease), { code: "ENOENT" });
+    const state = await one.status();
+    assert.equal(state.workerPid, result.workerPid);
+    assert.equal(state.fault, null);
+    assert.equal(state.pending, 0);
+    assert.equal(state.muted, true);
+    assert.equal(state.muteMode, "hold");
+    assert.deepEqual(state.settings, settings);
+    assert.deepEqual(await c.events(), []);
+
+    const accepted = await client.callTool({ name: "speak", arguments: { text: "accepted after recovery" } });
+    assert.notEqual(accepted.isError, true, accepted.content[0].text);
+    assert.equal((await one.status()).pending, 1);
+    const refused = await client.callTool({ name: "recover_queue" });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /待機中/);
+    assert.equal((await one.status()).pending, 1);
+  } finally {
+    await one.shutdownWorker().catch((error) => { if (error.code !== "ECONNREFUSED") throw error; });
+  }
 });
 
 test("worker stays exclusive, uses owned token permissions, and permits only its IPC", async (t) => {
